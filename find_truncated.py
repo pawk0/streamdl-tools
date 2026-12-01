@@ -918,20 +918,20 @@ def add_bitrate_context(results: list[Result]) -> None:
 
 # --------------------------------------------------------------------------- output
 
-COLUMNS = ["path", "size_bytes", "actual_duration_s", "stream_durations", "expected_duration_s",
-           "expected_source", "verdict", "confidence", "details", "checks_run", "checks_skipped",
+COLUMNS = ["path", "verdict", "size_bytes", "actual_duration_s", "stream_durations", "expected_duration_s",
+           "expected_source", "confidence", "details", "checks_run", "checks_skipped",
            "bitrate_kbps", "context"]
 
 
 def row(r: Result) -> dict:
     return {
         "path": r.path,
+        "verdict": r.verdict,
         "size_bytes": r.size,
         "actual_duration_s": round(r.duration, 3) if r.duration is not None else None,
         "stream_durations": {k: (round(v, 3) if v is not None else None) for k, v in r.stream_durations.items()},
         "expected_duration_s": round(r.expected, 3) if r.expected is not None else None,
         "expected_source": r.expected_source,
-        "verdict": r.verdict,
         "confidence": r.confidence,
         "details": r.details,
         "checks_run": r.checks_run,
