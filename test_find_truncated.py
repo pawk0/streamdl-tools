@@ -213,6 +213,7 @@ def build_damage_fixtures(root: str) -> None:
 
     encode("testsrc2", 440, 60, "seg")
     encode("testsrc", 880, 4, "ad", "-output_ts_offset", "21")  # overlaps the timestamps of segment 5
+    encode("smptebars", 1000, 60, "still")  # picture and tone repeat by themselves
 
     def read(name: str) -> bytes:
         with open(os.path.join(hls, name), "rb") as f:
@@ -228,6 +229,7 @@ def build_damage_fixtures(root: str) -> None:
         "twice": seg[:7] + seg[6:],
         "ad": seg[:6] + [read("ad00.ts")] + seg[6:],
         "restarted_counters": [restart_counters(s) for s in seg],
+        "still": [read(f"still{i:02d}.ts") for i in range(15)],
         "lost_packets": seg[:6] + [seg[6][:188 * 100] + seg[6][188 * 105:]] + seg[7:],
     }
     for name, parts in cases.items():
@@ -448,6 +450,9 @@ class Damage(unittest.TestCase):
     def test_intact(self):
         for ext in ("ts", "mp4", "mkv"):
             self.check(self.r, f"intact.{ext}", "ok", "high")
+            self.check(self.r, f"still.{ext}", "ok", "high")
+            self.check(self.blind, f"intact.{ext}", "unknown", "low")
+            self.check(self.blind, f"still.{ext}", "unknown", "low")
 
     def test_repeats_in_raw_ts(self):
         for rows in (self.r, self.blind):
@@ -457,29 +462,42 @@ class Damage(unittest.TestCase):
                 self.assertTrue(any("video" in d and f"{length} s from 0:24.0" in d for d in details), details)
                 self.assertFalse(any("[gap" in d for d in details), details)
 
-    def test_repeats_after_remux_show_as_extra_length(self):
+    def test_repeats_after_remux_found_by_content(self):
+        for rows in (self.r, self.blind):
+            for ext in ("mp4", "mkv"):
+                for name, length in (("quarter", "1.0"), ("half", "2.0"), ("twice", "4.0")):
+                    self.check(rows, f"{name}.{ext}", "repeated", "high")
+                    details = rows[f"{name}.{ext}"]["details"]
+                    for track in ("video", "audio"):
+                        self.assertTrue(any(track in d and f"{length} s from 0:24.0" in d for d in details), details)
+                    self.assertFalse(any("[gap" in d or "line up" in d for d in details), details)
+
+    def test_repeats_show_as_extra_length_without_packet_scan(self):
+        _, r, summary = scan("--fast", "--expected", self.expected, folder="damaged")
         for ext in ("mp4", "mkv"):
-            self.check(self.r, f"quarter.{ext}", "ok", "low")  # within the tolerance
-            self.assertIn(f"quarter.{ext}: file is 1.1 s LONGER", self.summary)
+            self.check(r, f"quarter.{ext}", "ok", "low")  # within the tolerance
+            self.assertIn(f"quarter.{ext}: file is 1.1 s LONGER", summary)
             for name in ("half", "twice"):
-                self.check(self.r, f"{name}.{ext}", "repeated", "low")
-            for name in ("quarter", "half", "twice"):
-                self.check(self.blind, f"{name}.{ext}", "unknown", "low")
+                self.check(r, f"{name}.{ext}", "repeated", "low")
 
     def test_long_skip(self):
         self.check(self.r, "skip3.ts", "gap", "high")
         for ext in ("mp4", "mkv"):  # ffmpeg closed up the 12 s jump
             self.check(self.r, f"skip3.{ext}", "truncated", "high")
-            self.check(self.blind, f"skip3.{ext}", "unknown", "low")
-            self.assertIn("skips over 10 s", self.blind[f"skip3.{ext}"]["details"][0])
+            self.check(self.blind, f"skip3.{ext}", "splice", "low")  # but the audio frames don't line up
+            self.assertIn("1 place(s): 0:24.0 (+11 ms)", self.blind[f"skip3.{ext}"]["details"][0])
 
     def test_long_skip_within_tolerance_is_not_high(self):
-        _, r, _ = scan("--expected", self.expected, "--tolerance-seconds", "15", folder="damaged")
+        wide = ("--expected", self.expected, "--tolerance-seconds", "15")
+        _, r, _ = scan("--fast", *wide, folder="damaged")
         self.check(r, "skip3.mp4", "ok", "low")
+        _, r, _ = scan(*wide, folder="damaged")
+        self.check(r, "skip3.mp4", "gap", "medium")  # short, and spliced
 
     def test_inserted_ad_is_not_a_repeat(self):
         self.check(self.r, "ad.ts", "gap", "low")
         self.assertTrue(any("jump backwards" in d for d in self.r["ad.ts"]["details"]), self.r["ad.ts"]["details"])
+        self.check(self.blind, "ad.mp4", "splice", "low")
 
     def test_continuity_confidence(self):
         self.check(self.r, "restarted_counters.ts", "gap", "low")
@@ -500,6 +518,39 @@ class Damage(unittest.TestCase):
 
 
 class Helpers(unittest.TestCase):
+    def test_repeated_content(self):
+        sys.path.insert(0, HERE)
+        import find_truncated as ft
+
+        def stream(items, step=0.1):
+            return [(round(i * step, 3), f"{x} {'K' if x % 10 == 0 else '_'}") for i, x in enumerate(items)]
+
+        def joins(**streams):
+            found = ft.find_repeated_content({k: stream(v) for k, v in streams.items()})
+            return {k: [(c.start, c.join) for c in v] for k, v in found.items()}
+
+        new = list(range(100))
+        self.assertEqual(joins(v=new), {"v": []})
+        self.assertEqual(joins(v=new[:50] + new[30:]), {"v": [(3.0, 5.0)]})             # written twice
+        self.assertEqual(joins(v=new[:44] + [999] + new[30:]), {"v": [(3.0, 4.5)]})     # cut-off packet
+        self.assertEqual(joins(v=new[:50] + new[33:]), {"v": []})                       # not from a keyframe
+        self.assertEqual(joins(v=new[:30] + new[30:50] * 4 + new[50:]), {"v": []})      # goes on repeating
+        self.assertEqual(joins(v=new[:30] + [30] * 40 + new[30:]), {"v": []})           # still picture
+        self.assertEqual(joins(v=new[:38] + new[30:]), {"v": []})                       # short, unconfirmed
+        self.assertEqual(joins(v=new[:38] + new[30:], a=new[:38] + new[30:]),
+                         {"v": [(3.0, 3.8)], "a": [(3.0, 3.8)]})                        # short, confirmed
+
+    def test_irregular_steps(self):
+        sys.path.insert(0, HERE)
+        import find_truncated as ft
+        step = 1024 / 48000
+        exact = [(i * step, "") for i in range(100)]
+        self.assertEqual(ft.irregular_steps([(round(t, 3), c) for t, c in exact]), [])  # Matroska rounding
+        shifted = [(t + (0.005 if i >= 50 else 0), c) for i, (t, c) in enumerate(exact)]
+        (at, off), = ft.irregular_steps(shifted)
+        self.assertAlmostEqual(at, 50 * step + 0.005)
+        self.assertAlmostEqual(off, 0.005)
+
     def test_backward_jumps(self):
         sys.path.insert(0, HERE)
         import find_truncated as ft

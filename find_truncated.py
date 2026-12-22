@@ -26,10 +26,11 @@ Checks, from most to least reliable:
                 a -c copy remux to MKV; for DASH (fragmented MP4 and WebM) it survives the
                 video+audio merge into MP4/MKV/WebM and the FixupDuplicateMoov remux, also
                 with a stale global sidx, because ffmpeg places fragments by their tfdt.
-                ffmpeg closes up jumps over 10 s when it remuxes MPEG-TS, so longer skips are
-                visible only in the raw .ts or through check 1.
-                In raw segment data, a backward jump followed by the same packets again
-                (same timestamps and sizes) is a segment written twice or partly.
+                ffmpeg closes up jumps over 10 s when it remuxes MPEG-TS. Usually the audio frames
+                then no longer line up at that point, which is reported as a possible splice.
+                Repeated data: in raw segment data, a backward jump followed by the same packets
+                again is a segment written twice or partly. A remux rewrites the timestamps but
+                not the packets, so there the same packets coming twice in a row show it.
                 MP3 files made by StreamDL's audio extraction are re-encoded with fresh
                 timestamps, and fragmented MP4 without tfdt runs its timestamps on, so this
                 check cannot see gaps in either (reported as not checkable).
@@ -83,7 +84,18 @@ REMUX_MAX_JUMP_SECONDS = 10.0
 # rarer than one per this many seconds don't fit that pattern.
 ISOLATED_BREAK_SECONDS = 30.0
 
-FLAGGED_VERDICTS = ("truncated", "gap", "repeated")
+# Audio codecs whose packets all last equally long, and how far (seconds) a step between two packets
+# may be off. Matroska rounds timestamps to 1 ms.
+FIXED_FRAME_AUDIO = {"aac", "ac3", "eac3", "mp2"}
+AUDIO_STEP_SLACK = 0.0015
+# Repeated content: shortest run of packets that counts, and how many packets at the cut may differ
+# (truncated, or merged with the next one).
+MIN_REPEAT_PACKETS = 5
+CUT_PACKETS = 3
+# Shorter repeats need a second track to confirm them: pure tones repeat by themselves for a moment.
+SHORT_REPEAT_SECONDS = 1.0
+
+FLAGGED_VERDICTS = ("truncated", "gap", "repeated", "splice")
 CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1, "": 0}
 
 
@@ -100,7 +112,7 @@ class Expected:
 
 @dataclass
 class Flag:
-    kind: str        # "truncated" | "gap" | "repeated"
+    kind: str        # "truncated" | "gap" | "repeated" | "splice"
     confidence: str  # "high" | "medium" | "low"
     detail: str
 
@@ -126,6 +138,7 @@ class Result:
     format_name: str = ""
     format_start: float | None = None
     length_doubt: str = ""  # within tolerance, but off by more than rounding explains
+    shortfall: float = 0.0  # seconds missing compared with the expected duration
     repeats: int = 0        # places where check 2 found the same packets twice
     resets: bool = False    # check 2 found other backward jumps (e.g. inserted ads)
 
@@ -593,7 +606,7 @@ class Checker:
                 frag = scan_fragmented_mp4(path)
             except OSError as e:
                 r.notes.append(f"could not read MP4 boxes: {e}")
-        self.check_timestamps(r, streams, labels)
+        self.check_timestamps(r, streams, labels, raw="mpegts" in r.format_name or frag is not None)
         if frag is not None and not frag.has_tfdt and "timestamps" in r.checks_run:
             # Without tfdt, a demuxer runs the timestamps on across a missing fragment.
             r.checks_run.remove("timestamps")
@@ -644,7 +657,7 @@ class Checker:
             r.checks_run.append("duration")
             tol = self.tolerance(expected)
             worst_name, worst = min(known.items(), key=lambda kv: kv[1])
-            shortfall = expected - worst
+            shortfall = r.shortfall = expected - worst
             if shortfall > tol:
                 which = "file" if worst_name == "container" else worst_name
                 r.flags.append(Flag("truncated", "high",
@@ -690,7 +703,9 @@ class Checker:
 
     # -- check 2
 
-    def check_timestamps(self, r: Result, streams: list[dict], labels: dict[int, str]) -> None:
+    def check_timestamps(self, r: Result, streams: list[dict], labels: dict[int, str],
+                         raw: bool) -> None:
+        """raw: the file is still in segment form, so its timestamps are the original ones."""
         wanted: dict[int, str] = {}
         for s in streams:
             if s.get("codec_name") == "mp3":
@@ -702,11 +717,11 @@ class Checker:
         if not wanted:
             return
 
-        cmd = [self.args.ffprobe, "-v", "error", "-show_entries",
-               "packet=stream_index,pts_time,dts_time,duration_time,size", "-of", "compact=p=0",
+        cmd = [self.args.ffprobe, "-v", "error", "-show_data_hash", "crc32", "-show_entries",
+               "packet=stream_index,pts_time,dts_time,duration_time,size,data_hash,flags", "-of", "compact=p=0",
                "-i", ff_input(r.path)]
         pts: dict[int, list[tuple[float, float]]] = {i: [] for i in wanted}
-        stored: dict[int, list[tuple[float, str]]] = {i: [] for i in wanted}  # (dts, size) in file order
+        stored: dict[int, list[tuple[float, str]]] = {i: [] for i in wanted}  # (dts, content) in file order
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,  # noqa: S603
                                     stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace", bufsize=1 << 16)
@@ -733,7 +748,8 @@ class Checker:
                 continue
             pts[idx].append((p, parse_float(fields.get("duration_time")) or 0.0))
             if d is not None:
-                stored[idx].append((d, fields.get("size", "")))
+                stored[idx].append((d, " ".join(
+                    fields.get(k, "") for k in ("size", "data_hash", "flags"))))
         proc.wait()
         t.join(timeout=5)
         if proc.returncode != 0 and not any(pts.values()):
@@ -749,6 +765,7 @@ class Checker:
         for idx, packets in pts.items():
             label = wanted[idx]
             if len(packets) < 3:
+                stored.pop(idx)
                 r.skip(f"timestamps[{label}]", f"only {len(packets)} timestamped packets")
                 continue
             checked += 1
@@ -784,6 +801,11 @@ class Checker:
             r.flags.append(Flag("repeated", "high",
                                 f"{wanted[idx]}: the same packets are stored twice in a row in {len(found)} "
                                 f"place(s): {shown}{more} (a segment written twice, or partly and then in full)"))
+        copies = {} if raw or r.repeats else find_repeated_content(stored)
+        self.report_copies(r, copies, stored, wanted)
+        per_stream_gaps = drop_explained_gaps(r, copies, stored, wanted, per_stream_gaps)
+        if not raw:
+            self.check_splices(r, streams, copies, stored, wanted, per_stream_gaps)
         gapped = {k: v for k, v in per_stream_gaps.items() if v}
         if not gapped:
             return
@@ -798,6 +820,55 @@ class Checker:
             r.notes.append(f"no jump in {', '.join(clean)}: may be a source-side dropout rather than a lost segment")
         if r.resets:
             r.notes.append("HLS discontinuities (e.g. inserted ads) can also cause jumps")
+
+    def report_copies(self, r: Result, copies: dict[int, list[Copy]], stored: dict[int, list[tuple[float, str]]],
+                      labels: dict[int, str]) -> None:
+        for idx, found in copies.items():
+            if not found:
+                continue
+            r.repeats = max(r.repeats, len(found))
+            support = [copy_support(c, idx, copies, stored) for c in found]
+            confidence = max(support, key=CONFIDENCE_RANK.__getitem__)
+            origin = stored[idx][0][0]
+            shown = ", ".join(f"{c.join - c.start:.1f} s from {fmt_time(c.start - origin)}" for c in found[:10])
+            more = f" (+{len(found) - 10} more)" if len(found) > 10 else ""
+            why = {"high": "", "medium": "; no other track can confirm it",
+                   "low": "; another track does not repeat there, so this may be a still or looping picture"}[confidence]
+            r.flags.append(Flag("repeated", confidence,
+                                f"{labels[idx]}: the same packets are stored twice in a row in {len(found)} "
+                                f"place(s): {shown}{more} (a segment written twice, or partly and then in full{why})"))
+
+    def check_splices(self, r: Result, streams: list[dict], copies: dict[int, list[Copy]],
+                      stored: dict[int, list[tuple[float, str]]], labels: dict[int, str],
+                      gaps: dict[str, list[tuple[float, float]]]) -> None:
+        """Closing up a skip shifts all tracks by one amount, which rarely is a whole number of
+        audio frames: one step between two audio packets is then a few ms off."""
+        known = [(c.start - stored[i][0][0], c.end - stored[i][0][0]) for i, found in copies.items() for c in found]
+        known += [(at, at + length) for found in gaps.values() for at, length in found]
+        for s in streams:
+            idx = s["index"]
+            if idx not in stored or s.get("codec_name") not in FIXED_FRAME_AUDIO:
+                continue
+            origin = stored[idx][0][0]
+            places = [(at - origin, off) for at, off in irregular_steps(stored[idx])
+                      if not any(a - 1.0 <= at - origin <= b + 1.0 for a, b in known)]
+            if not places:
+                continue
+            shown = ", ".join(f"{fmt_time(at)} ({off * 1000:+.0f} ms)" for at, off in places[:10])
+            more = f" (+{len(places) - 10} more)" if len(places) > 10 else ""
+            detail = f"{labels[idx]}: audio frames don't line up in {len(places)} place(s): {shown}{more}"
+            if (stored[idx][-1][0] - origin) / len(places) < ISOLATED_BREAK_SECONDS:
+                r.notes.append(f"{detail}; too often for skipped segments, probably how the source was packaged")
+            elif REMUX_MAX_JUMP_SECONDS < r.shortfall <= self.tolerance(r.expected or 0.0):
+                r.flags.append(Flag("gap", "medium", f"{detail}; together with the {r.shortfall:.1f} s missing "
+                                    "from the expected length, segments were probably skipped there"))
+            elif r.expected is not None:  # the duration check already says whether anything is missing
+                r.notes.append(f"{detail}: a splice, e.g. skipped segments, an inserted ad or a stream restart")
+            else:
+                r.flags.append(Flag("splice", "low",
+                                    f"{detail}: more than {REMUX_MAX_JUMP_SECONDS:.0f} s of segments may have been "
+                                    "skipped there; an inserted ad, a stream restart or a repeated still "
+                                    "picture looks the same"))
 
     # -- check 3
 
@@ -927,10 +998,10 @@ class Checker:
 def find_backward_jumps(
         stored: dict[int, list[tuple[float, str]]], min_reset: float,
 ) -> tuple[dict[int, list[float]], dict[int, list[tuple[float, float]]]]:
-    """Places where a stream's decode timestamps jump backwards, from its (dts, size) packets in
+    """Places where a stream's decode timestamps jump backwards, from its (dts, content) packets in
     file order. Returns per stream the plain resets (dts before the jump; only jumps over
     min_reset) and the repeats (start, length): jumps after which the packets just before the
-    jump come again, with the same timestamps and sizes. Inserted ads jump back too, but don't
+    jump come again, with the same timestamps and content. Inserted ads jump back too, but don't
     repeat what precedes them."""
     resets: dict[int, list[float]] = {}
     repeats: dict[int, list[tuple[float, float]]] = {}
@@ -959,7 +1030,7 @@ def find_backward_jumps(
                 contradicted.append(prev)
             if prev - back_to > min_reset:
                 resets[idx].append(prev)
-    # Constant-bitrate audio can match by chance, so every stream has to agree.
+    # Silent audio can match by chance, so every stream has to agree.
     for idx, found in repeats.items():
         for at, length in list(found):
             if any(abs(at + length - c) <= 1.0 for c in contradicted):
@@ -967,6 +1038,100 @@ def find_backward_jumps(
                 if length > min_reset:
                     resets[idx].append(at + length)
     return resets, repeats
+
+
+@dataclass
+class Copy:
+    """A stretch of packets stored twice in a row (decode timestamps)."""
+    start: float  # of the first copy
+    join: float   # where the second copy starts
+    end: float    # of the second copy
+
+
+def find_repeated_content(stored: dict[int, list[tuple[float, str]]]) -> dict[int, list[Copy]]:
+    """Per stream, the places where a run of packets is followed at once by the same packets.
+    Still pictures and silence repeat by themselves: they are left out because they hold few
+    different packets, go on repeating, or don't start at a keyframe like a segment does."""
+    result: dict[int, list[Copy]] = {}
+    for idx, packets in stored.items():
+        result[idx] = []
+        content = [c for _, c in packets]
+        latest: dict[str, int] = {}
+        i = 0
+        while i < len(content):
+            lag = i - latest.get(content[i], i)
+            if not lag:
+                latest[content[i]] = i
+                i += 1
+                continue
+            n = 0  # length of the run that repeats what came `lag` packets earlier
+            while i + n < len(content) and content[i + n] == content[i + n - lag]:
+                latest[content[i + n]] = i + n
+                n += 1
+            if (n >= MIN_REPEAT_PACKETS and lag - CUT_PACKETS <= n <= lag
+                    and " K" in content[i] and distinct(content[i - lag:i]) >= 0.5):
+                result[idx].append(Copy(packets[i - lag][0], packets[i][0], packets[i + n - 1][0]))
+            i += n
+    return {idx: [c for c in found if c.join - c.start >= SHORT_REPEAT_SECONDS or confirmed(c, idx, result)]
+            for idx, found in result.items()}
+
+
+def distinct(items: list[str]) -> float:
+    return len(set(items)) / len(items) if items else 0.0
+
+
+def confirmed(copy: Copy, idx: int, copies: dict[int, list[Copy]]) -> bool:
+    """Does another stream repeat from the same place?"""
+    return any(abs(c.start - copy.start) <= 1.0 for other, found in copies.items() if other != idx for c in found)
+
+
+def copy_support(copy: Copy, idx: int, copies: dict[int, list[Copy]],
+                 stored: dict[int, list[tuple[float, str]]]) -> str:
+    """Confidence in a repeat: high when another stream repeats at the same place, low when
+    another stream has new content during the second copy, medium when none can tell."""
+    if confirmed(copy, idx, copies):
+        return "high"
+    for other, packets in stored.items():
+        if other == idx:
+            continue
+        earlier = {c for t, c in packets if t < copy.join - 0.5}
+        second = [c for t, c in packets if copy.join + 0.5 <= t <= copy.end - 0.5]
+        if len(second) >= MIN_REPEAT_PACKETS and sum(c not in earlier for c in second) >= len(second) / 2:
+            return "low"
+    return "medium"
+
+
+def drop_explained_gaps(r: Result, copies: dict[int, list[Copy]], stored: dict[int, list[tuple[float, str]]],
+                        labels: dict[int, str], gaps: dict[str, list[tuple[float, float]]],
+                        ) -> dict[str, list[tuple[float, float]]]:
+    """Remuxing repeated data can leave a forward jump in or next to it, no longer than the
+    repeated stretch: nothing is missing there."""
+    every = [c for found in copies.values() for c in found]
+    kept: dict[str, list[tuple[float, float]]] = {}
+    dropped = 0
+    for idx, label in labels.items():
+        if label not in gaps:
+            continue
+        origin = stored[idx][0][0] if stored.get(idx) else 0.0
+        kept[label] = [(at, length) for at, length in gaps[label]
+                       if not any(c.start - origin - 0.5 <= at <= c.end - origin + 0.5
+                                  and length <= c.join - c.start + 0.5 for c in every)]
+        dropped += len(gaps[label]) - len(kept[label])
+    if dropped:
+        r.notes.append(f"{dropped} timestamp jump(s) next to the repeated data left out: remuxing it causes them")
+    return kept
+
+
+def irregular_steps(packets: list[tuple[float, str]]) -> list[tuple[float, float]]:
+    """(time, deviation) where two packets are not the usual step apart. The first and last few
+    are ignored: encoder priming and trimming change them."""
+    times = [t for t, _ in packets]
+    steps = [b - a for a, b in zip(times, times[1:])]
+    if len(steps) < 10:
+        return []
+    usual = statistics.median(steps)
+    return [(times[i + 1], step - usual) for i, step in enumerate(steps)
+            if 2 <= i < len(steps) - 2 and abs(step - usual) > AUDIO_STEP_SLACK]
 
 
 def parse_float(text: str | None) -> float | None:
@@ -1007,8 +1172,7 @@ def decide(r: Result) -> None:
     if found_nothing:
         msg += f"; {', '.join(found_nothing)} found nothing"
     if "timestamps" in r.checks_run and "mpegts" not in r.format_name:
-        msg += (f"; in a file remuxed from MPEG-TS, skips over {REMUX_MAX_JUMP_SECONDS:.0f} s and repeated "
-                "segments leave no trace in the timestamps")
+        msg += (f"; in a file remuxed from MPEG-TS, a skip over {REMUX_MAX_JUMP_SECONDS:.0f} s can leave no trace")
     r.details = [msg] + r.notes
 
 
@@ -1076,13 +1240,17 @@ def summary(results: list[Result], skipped_unfinished: list[str], unused_mapping
     lines = [f"Scanned {len(results)} file(s): " + ", ".join(f"{counts[v]} {v}" for v in order if v in counts)]
     if skipped_unfinished:
         lines.append(f"Skipped {len(skipped_unfinished)} unfinished item(s) (.part/.ytdl/staging folder).")
-    flagged = [r for r in results if r.verdict in FLAGGED_VERDICTS]
+    splices = [r for r in results if r.verdict == "splice"]
+    flagged = [r for r in results if r.verdict in FLAGGED_VERDICTS and r not in splices]
     flagged.sort(key=lambda r: (-CONFIDENCE_RANK[r.confidence], r.path))
     if flagged:
         lines.append("\nProbably damaged (consider downloading again):")
         for r in flagged:
             lines.append(f"  [{r.verdict}, {r.confidence}] {r.path}")
             lines.append(f"      {r.details[0]}")
+    if splices:
+        lines.append("\nPossible splices (play these places: skipped segments, or just an ad or a restart):")
+        lines += [f"  {r.path}: {r.details[0]}" for r in splices]
     unreadable = [r for r in results if r.verdict == "unreadable"]
     if unreadable:
         lines.append("\nUnreadable:")

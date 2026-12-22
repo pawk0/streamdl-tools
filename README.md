@@ -16,7 +16,7 @@ python3 find_truncated.py ~/Downloads/StreamDL --expected durations.csv --csv re
 ```
 
 Without `--csv`/`--json`, the table goes to stdout as CSV. The summary always goes to stderr.
-Exit code: 0 = nothing flagged, 1 = something flagged (`truncated`, `gap` or `repeated`), 2 = usage error.
+Exit code: 0 = nothing flagged, 1 = something flagged (`truncated`, `gap`, `repeated` or `splice`), 2 = usage error.
 
 ## Verdicts
 
@@ -24,7 +24,8 @@ Exit code: 0 = nothing flagged, 1 = something flagged (`truncated`, `gap` or `re
 |---|---|
 | `truncated` | shorter than the expected duration (high), or one track much shorter than another (medium) |
 | `gap` | a jump in the timestamps (high when every track shows it), MPEG-TS continuity errors, or missing DASH fragment numbers |
-| `repeated` | a segment written twice, or partly and then in full; nothing is necessarily missing. High when a raw file holds the same packets twice in a row, low when a file is only longer than expected |
+| `repeated` | a segment written twice, or partly and then in full; nothing is necessarily missing. High when two tracks (or a raw segment file) hold the same packets twice in a row, medium when only one track can show it, low when another track doesn't repeat there or the file is only longer than expected |
+| `splice` | the audio frames don't line up at some point (always low): more than ~10 s may have been skipped there, but an inserted ad or a stream restart looks the same. Play that place to find out |
 | `ok` | matches the expected duration **and** no gaps (high); `medium` if the gap check couldn't run (MP3, `--fast`); `low` if the length is within the tolerance but off by more than rounding explains (over 0.5 s too long, or over 10 s too short after a remux): worth a look, and listed in the summary |
 | `unknown` | no usable expected duration, so **a missing ending can't be seen**. This does not mean the file is fine |
 | `unreadable` | ffprobe can't open it |
@@ -51,7 +52,7 @@ Live manifests (no `#EXT-X-ENDLIST`, or `type="dynamic"`) are flagged in `expect
 
 ## Options worth knowing
 
-* `--fast`: duration check only (no packet scan). About 0.3 s per file instead of about 3.7 s per hour of video.
+* `--fast`: duration check only (no packet scan). About 0.3 s per file instead of about 8 s per hour of video (12 Mb/s, file already cached).
 * `--tolerance-seconds 2 --tolerance-percent 2`: allowed difference is the larger of the two. With
   the default, one dropped 2 s segment in an MP3 (where gaps are otherwise invisible) is *not* caught;
   `--tolerance-seconds 1` catches it.
@@ -91,14 +92,15 @@ of the real yt-dlp, with StreamDL's pre-#63 options and a local server returning
 * HLS discontinuities (inserted ads, stream restarts) can also produce timestamp jumps. Backward jumps
   lower the confidence to medium.
 * **More than ~10 s skipped in one place leaves no jump after a remux from MPEG-TS.** ffmpeg treats a longer
-  jump as a discontinuity (`-dts_delta_threshold`) and closes it up, so the file is just shorter. Only
-  `--expected` shows the loss; without it the file is `unknown`. The raw `.ts` still shows the jump.
-* **Partial or repeated segments leave only extra length after a remux**, so they too need `--expected`.
-  Up to 0.5 s extra counts as rounding. Over the tolerance the file is `repeated` (low), unless the
+  jump as a discontinuity (`-dts_delta_threshold`) and closes it up, so the file is just shorter. The
+  audio frames then often don't line up, which gives `splice`. In a test with 144 such skips (4 s segments), about
+  half did. The others were a whole number of audio frames long, or off by less than 1.5 ms: those are `unknown` without
+  `--expected`. The raw `.ts` still shows the jump. Opus and Vorbis audio is not checked for splices.
+* **Partial or repeated segments** are found by content (packet hashes), with or without a remux. In still or
+  looping pictures and silence, which repeat by themselves, they can be missed, or show up as `gap` or `splice`.
+  An ad or slate that the source itself played twice in a row looks like a repeat.
+* **Extra length** is the fallback with `--expected`. Up to 0.5 s counts as rounding. Over the tolerance the file is `repeated` (low), unless the
   excess is above 60 s or 20% of the expected duration: then the mapping entry is probably for a different file.
-* In raw MPEG-TS, a repeat is recognised by the same packets (timestamps and sizes) coming twice in a
-  row. Inserted ads also jump backward but hold different packets. The same ad played twice back to back
-  with the same timestamps would look like a repeat.
 * Continuity errors without any timestamp jump get `low` confidence when they are frequent (some packagers
   restart the counters in every segment) or come with a backward jump (inserted ads), and `medium` when there
   is at most one per 30 s.
@@ -121,5 +123,5 @@ python3 test_find_truncated.py
 Builds the handoff's fixtures with ffmpeg (complete, missing ending, gap in the middle as
 MP4/MKV/TS, MP3 of the gap; the same for DASH as merged MP4/MKV/WebM, plus raw fragmented MP4 with
 a global `sidx`, with and without `tfdt`, and the MPD as the expected-duration source; merged file with short audio, awkward filenames, an unreadable file,
-`.part`/`.ytdl`/staging leftovers; and a 60 s stream with a 12 s skip, partial and repeated segments, an inserted ad
-and restarted continuity counters, as TS/MP4/MKV) and checks every verdict. `--keep DIR` keeps the fixtures.
+`.part`/`.ytdl`/staging leftovers; and a 60 s stream with a 12 s skip, partial and repeated segments, an inserted ad,
+a still picture with a tone, and restarted continuity counters, as TS/MP4/MKV) and checks every verdict. `--keep DIR` keeps the fixtures.
