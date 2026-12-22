@@ -3,8 +3,10 @@
 
 Before StreamDL PR #63, yt-dlp ran with skip_unavailable_fragments on (its default): a
 segment that still failed after its retries (typically an expired signed URL returning 403)
-was skipped and the task was still marked completed. This script scans folders of finished
-downloads and flags files that look affected. It is strictly read-only: it never modifies,
+was skipped and the task was still marked completed. Before PRs #102 and #103, a resumed
+download could also skip several segments in a row, and a crash or failed write could leave a
+partial segment before the full one, or write a segment twice. This script scans folders of
+finished downloads and flags files that look affected. It is strictly read-only: it never modifies,
 moves or deletes media files. The only things it writes are the reports you ask for.
 
 Checks, from most to least reliable:
@@ -16,12 +18,18 @@ Checks, from most to least reliable:
                 cannot run and such files are reported as "unknown", never as "ok".
                 Without an expected duration, video and audio tracks of very different
                 lengths are still flagged (one track was cut short), with medium confidence.
+                A file somewhat longer than expected may contain repeated data (a segment
+                written twice, or partly and then in full).
   2. timestamps A dropped segment leaves a jump in the presentation timestamps, because
                 yt-dlp joins segments without rewriting them. Verified with ffmpeg 6.1 and
                 yt-dlp 2026.11: for HLS the jump survives yt-dlp's MPEG-TS -> MP4 fixup and
                 a -c copy remux to MKV; for DASH (fragmented MP4 and WebM) it survives the
                 video+audio merge into MP4/MKV/WebM and the FixupDuplicateMoov remux, also
                 with a stale global sidx, because ffmpeg places fragments by their tfdt.
+                ffmpeg closes up jumps over 10 s when it remuxes MPEG-TS, so longer skips are
+                visible only in the raw .ts or through check 1.
+                In raw segment data, a backward jump followed by the same packets again
+                (same timestamps and sizes) is a segment written twice or partly.
                 MP3 files made by StreamDL's audio extraction are re-encoded with fresh
                 timestamps, and fragmented MP4 without tfdt runs its timestamps on, so this
                 check cannot see gaps in either (reported as not checkable).
@@ -62,6 +70,20 @@ STAGING_DIR_NAME = ".streamdl-incomplete"  # StreamDL's folder for unfinished do
 # name.temp.mp4 (merge/fixup output in progress).
 UNFINISHED_RE = re.compile(r"(\.part|\.ytdl|\.part-frag\d+(\.part)?|\.temp\.[^.]+)$", re.IGNORECASE)
 
+# Length differences up to this are normal rounding (intact files were within about 0.03 s, but
+# expected durations are often rounded to whole seconds).
+ROUNDING_SECONDS = 0.5
+# A file longer than expected by more than the tolerance, but by no more than both of these, may
+# contain repeated segments. Beyond them the expected duration is more likely for another file.
+MAX_REPEAT_SECONDS = 60.0
+MAX_REPEAT_FRACTION = 0.2
+# ffmpeg's -dts_delta_threshold: remuxing MPEG-TS closes up timestamp jumps longer than this.
+REMUX_MAX_JUMP_SECONDS = 10.0
+# Packagers that restart continuity counters do it in every segment (a few seconds each). Breaks
+# rarer than one per this many seconds don't fit that pattern.
+ISOLATED_BREAK_SECONDS = 30.0
+
+FLAGGED_VERDICTS = ("truncated", "gap", "repeated")
 CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1, "": 0}
 
 
@@ -78,7 +100,7 @@ class Expected:
 
 @dataclass
 class Flag:
-    kind: str        # "truncated" | "gap"
+    kind: str        # "truncated" | "gap" | "repeated"
     confidence: str  # "high" | "medium" | "low"
     detail: str
 
@@ -103,6 +125,9 @@ class Result:
     notes: list[str] = field(default_factory=list)
     format_name: str = ""
     format_start: float | None = None
+    length_doubt: str = ""  # within tolerance, but off by more than rounding explains
+    repeats: int = 0        # places where check 2 found the same packets twice
+    resets: bool = False    # check 2 found other backward jumps (e.g. inserted ads)
 
     def skip(self, check: str, reason: str) -> None:
         self.checks_skipped.append(f"{check}: {reason}")
@@ -626,12 +651,8 @@ class Checker:
                                     f"{which} is {fmt_time(worst)} long, expected {fmt_time(expected)}: "
                                     f"{shortfall:.1f} s ({shortfall / expected:.0%}) missing "
                                     f"(tolerance {tol:.1f} s)"))
-            elif max(known.values()) > expected + tol:
-                r.notes.append(f"file is {max(known.values()) - expected:.1f} s LONGER than the expected "
-                               f"{fmt_time(expected)}: the mapping entry is probably for a different file")
-                r.checks_run.remove("duration")
-                r.skip("duration", "expected duration does not match this file (file is longer)")
-                r.expected = None
+            else:
+                self.check_excess(r, expected, max(known.values()) - expected, shortfall, tol)
 
         # Without an expected duration, tracks of very different length still show a cut.
         stream_known = {k: v for k, v in r.stream_durations.items() if v is not None}
@@ -643,6 +664,29 @@ class Checker:
                 r.flags.append(Flag("truncated", "medium",
                                     f"{short_name} is {fmt_time(short)} but {long_name} is {fmt_time(long)}: "
                                     f"one track was probably cut short ({long - short:.1f} s difference)"))
+
+    def check_excess(self, r: Result, expected: float, excess: float, shortfall: float, tol: float) -> None:
+        """The file is not too short: is it longer than expected, or short by a closed-up skip?"""
+        longer = f"file is {excess:.1f} s LONGER than the expected {fmt_time(expected)}"
+        live = "live" in r.expected_source  # the playlist may have been fetched before it was complete
+        if excess > tol:
+            if not live and excess <= min(MAX_REPEAT_SECONDS, expected * MAX_REPEAT_FRACTION):
+                r.flags.append(Flag("repeated", "low",
+                                    f"{longer}: a segment may have been written twice, or partly and then in "
+                                    "full (or the mapping entry is for a different file)"))
+                return
+            r.notes.append(f"{longer}: " + ("the live playlist probably did not list everything" if live else
+                                            "the mapping entry is probably for a different file"))
+            r.checks_run.remove("duration")
+            r.skip("duration", "expected duration does not match this file (file is longer)")
+            r.expected = None
+        elif excess > ROUNDING_SECONDS and not live:
+            r.length_doubt = (f"{longer}: within the tolerance, but a segment may have been written twice, "
+                              "or partly and then in full")
+        elif shortfall > REMUX_MAX_JUMP_SECONDS and "mpegts" not in r.format_name:
+            r.length_doubt = (f"file is {shortfall:.1f} s shorter than the expected {fmt_time(expected)}: within "
+                              f"the tolerance, but skipped segments of more than {REMUX_MAX_JUMP_SECONDS:.0f} s "
+                              "in a row leave no timestamp jump after a remux")
 
     # -- check 2
 
@@ -659,11 +703,10 @@ class Checker:
             return
 
         cmd = [self.args.ffprobe, "-v", "error", "-show_entries",
-               "packet=stream_index,pts_time,dts_time,duration_time", "-of", "compact=p=0",
+               "packet=stream_index,pts_time,dts_time,duration_time,size", "-of", "compact=p=0",
                "-i", ff_input(r.path)]
         pts: dict[int, list[tuple[float, float]]] = {i: [] for i in wanted}
-        dts_resets: dict[int, list[float]] = {i: [] for i in wanted}
-        last_dts: dict[int, float] = {}
+        stored: dict[int, list[tuple[float, str]]] = {i: [] for i in wanted}  # (dts, size) in file order
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,  # noqa: S603
                                     stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace", bufsize=1 << 16)
@@ -690,16 +733,16 @@ class Checker:
                 continue
             pts[idx].append((p, parse_float(fields.get("duration_time")) or 0.0))
             if d is not None:
-                prev = last_dts.get(idx)
-                if prev is not None and d < prev - self.args.gap_min_seconds:
-                    dts_resets[idx].append(prev)
-                last_dts[idx] = d
+                stored[idx].append((d, fields.get("size", "")))
         proc.wait()
         t.join(timeout=5)
         if proc.returncode != 0 and not any(pts.values()):
             r.skip("timestamps", "ffprobe could not list packets: "
                    + (err_lines[-1].strip() if err_lines else f"exit {proc.returncode}"))
             return
+
+        dts_resets, repeats = find_backward_jumps(stored, self.args.gap_min_seconds)
+        r.resets = any(dts_resets.values())
 
         per_stream_gaps: dict[str, list[tuple[float, float]]] = {}
         checked = 0
@@ -731,12 +774,21 @@ class Checker:
         if not checked:
             return
         r.checks_run.append("timestamps")
+        for idx, found in repeats.items():
+            if not found:
+                continue
+            r.repeats = max(r.repeats, len(found))
+            origin = pts[idx][0][0] if pts[idx] else 0.0
+            shown = ", ".join(f"{length:.1f} s from {fmt_time(at - origin)}" for at, length in found[:10])
+            more = f" (+{len(found) - 10} more)" if len(found) > 10 else ""
+            r.flags.append(Flag("repeated", "high",
+                                f"{wanted[idx]}: the same packets are stored twice in a row in {len(found)} "
+                                f"place(s): {shown}{more} (a segment written twice, or partly and then in full)"))
         gapped = {k: v for k, v in per_stream_gaps.items() if v}
         if not gapped:
             return
         all_agree = len(gapped) == len(per_stream_gaps)
-        any_resets = any(dts_resets.values())
-        confidence = "high" if all_agree and not any_resets else "medium"
+        confidence = "high" if all_agree and not r.resets else "medium"
         for label, gaps in gapped.items():
             shown = ", ".join(f"{g:.1f} s at {fmt_time(at)}" for at, g in gaps[:10])
             more = f" (+{len(gaps) - 10} more)" if len(gaps) > 10 else ""
@@ -744,7 +796,7 @@ class Checker:
         if not all_agree:
             clean = [k for k in per_stream_gaps if k not in gapped]
             r.notes.append(f"no jump in {', '.join(clean)}: may be a source-side dropout rather than a lost segment")
-        if any_resets:
+        if r.resets:
             r.notes.append("HLS discontinuities (e.g. inserted ads) can also cause jumps")
 
     # -- check 3
@@ -789,6 +841,7 @@ class Checker:
         if not per_pid:
             return
         breaks = max(per_pid.values())
+        unexplained = breaks - r.repeats  # every repeated stretch breaks the counters once
         # Positions: corrupt packets near each other belong to the same break.
         positions: list[float] = []
         for t in sorted(corrupt_dts):
@@ -801,8 +854,19 @@ class Checker:
             if r.format_start is None:
                 where += " (raw stream time)"
         has_ts_gap = any(f.kind == "gap" for f in r.flags)
+        if unexplained <= 0 and not has_ts_gap:
+            r.notes.append(f"MPEG-TS continuity counter broke {breaks} time(s){where}, explained by the repeated data")
+            return
         if has_ts_gap:
             confidence = "high"
+        elif "timestamps" in r.checks_run and r.resets:
+            confidence = "low"
+            r.notes.append("continuity errors along with backward timestamp jumps: possibly an inserted ad "
+                           "or a stream restart")
+        elif "timestamps" in r.checks_run and (r.duration or 0.0) / unexplained >= ISOLATED_BREAK_SECONDS:
+            confidence = "medium"
+            r.notes.append("continuity errors without timestamp jumps, too few for a packager that restarts "
+                           "counters per segment: lost TS packets or a cut-off segment")
         elif "timestamps" in r.checks_run:
             # Counters break but timestamps run on: some packagers restart the counters in every
             # segment, which looks like this without anything being lost.
@@ -860,6 +924,51 @@ class Checker:
                             f"{missing} DASH fragment(s) missing from the numbering: " + ", ".join(where)))
 
 
+def find_backward_jumps(
+        stored: dict[int, list[tuple[float, str]]], min_reset: float,
+) -> tuple[dict[int, list[float]], dict[int, list[tuple[float, float]]]]:
+    """Places where a stream's decode timestamps jump backwards, from its (dts, size) packets in
+    file order. Returns per stream the plain resets (dts before the jump; only jumps over
+    min_reset) and the repeats (start, length): jumps after which the packets just before the
+    jump come again, with the same timestamps and sizes. Inserted ads jump back too, but don't
+    repeat what precedes them."""
+    resets: dict[int, list[float]] = {}
+    repeats: dict[int, list[tuple[float, float]]] = {}
+    contradicted: list[float] = []  # jumps where a stream clearly holds different packets
+    for idx, packets in stored.items():
+        resets[idx], repeats[idx] = [], []
+        jumps = [i for i in range(1, len(packets)) if packets[i][0] < packets[i - 1][0]]
+        for n, i in enumerate(jumps):
+            back_to, prev = packets[i][0], packets[i - 1][0]
+            run_start = jumps[n - 1] if n else 0
+            run_end = jumps[n + 1] if n + 1 < len(jumps) else len(packets)
+            first = i
+            while first > run_start and packets[first - 1][0] >= back_to:
+                first -= 1
+            last = i
+            while last < run_end and packets[last][0] <= prev:
+                last += 1
+            before, after = packets[first:i], packets[i:last]
+            # Not all need to match: the packets at the cut are truncated or merged with the next.
+            matches = len(set(before) & set(after))
+            shorter = min(len(before), len(after))
+            if matches >= 2 and matches >= shorter / 2:
+                repeats[idx].append((back_to, prev - back_to))
+                continue
+            if shorter >= 5:
+                contradicted.append(prev)
+            if prev - back_to > min_reset:
+                resets[idx].append(prev)
+    # Constant-bitrate audio can match by chance, so every stream has to agree.
+    for idx, found in repeats.items():
+        for at, length in list(found):
+            if any(abs(at + length - c) <= 1.0 for c in contradicted):
+                found.remove((at, length))
+                if length > min_reset:
+                    resets[idx].append(at + length)
+    return resets, repeats
+
+
 def parse_float(text: str | None) -> float | None:
     if text is None or text in ("", "N/A"):
         return None
@@ -872,15 +981,19 @@ def parse_float(text: str | None) -> float | None:
 
 def decide(r: Result) -> None:
     if r.flags:
-        best = max(r.flags, key=lambda f: (CONFIDENCE_RANK[f.confidence], f.kind == "truncated"))
+        best = max(r.flags, key=lambda f: (CONFIDENCE_RANK[f.confidence], -FLAGGED_VERDICTS.index(f.kind)))
         r.verdict, r.confidence = best.kind, best.confidence
         r.details = [f"[{f.kind}, {f.confidence}] {f.detail}" for f in
-                     sorted(r.flags, key=lambda f: -CONFIDENCE_RANK[f.confidence])] + r.notes
+                     sorted(r.flags, key=lambda f: -CONFIDENCE_RANK[f.confidence])]
+        r.details += ([r.length_doubt] if r.length_doubt else []) + r.notes
         return
     if "duration" in r.checks_run:
         r.verdict = "ok"
         gap_checked = "timestamps" in r.checks_run and not any(s.startswith("timestamps") for s in r.checks_skipped)
-        if gap_checked:
+        if r.length_doubt:
+            r.confidence = "low"
+            r.details = [r.length_doubt] + r.notes
+        elif gap_checked:
             r.confidence = "high"
             r.details = ["duration matches the expected length and no timestamp jumps"] + r.notes
         else:
@@ -890,9 +1003,12 @@ def decide(r: Result) -> None:
         return
     r.verdict, r.confidence = "unknown", "low"
     found_nothing = [c for c in r.checks_run if c != "duration"]
-    msg = "no expected duration, so a missing ending cannot be detected (it looks like a shorter, valid file)"
+    msg = "no usable expected duration, so a missing ending cannot be detected (it looks like a shorter, valid file)"
     if found_nothing:
         msg += f"; {', '.join(found_nothing)} found nothing"
+    if "timestamps" in r.checks_run and "mpegts" not in r.format_name:
+        msg += (f"; in a file remuxed from MPEG-TS, skips over {REMUX_MAX_JUMP_SECONDS:.0f} s and repeated "
+                "segments leave no trace in the timestamps")
     r.details = [msg] + r.notes
 
 
@@ -956,11 +1072,11 @@ def summary(results: list[Result], skipped_unfinished: list[str], unused_mapping
     counts: dict[str, int] = {}
     for r in results:
         counts[r.verdict] = counts.get(r.verdict, 0) + 1
-    order = ["truncated", "gap", "unreadable", "unknown", "ok"]
+    order = [*FLAGGED_VERDICTS, "unreadable", "unknown", "ok"]
     lines = [f"Scanned {len(results)} file(s): " + ", ".join(f"{counts[v]} {v}" for v in order if v in counts)]
     if skipped_unfinished:
         lines.append(f"Skipped {len(skipped_unfinished)} unfinished item(s) (.part/.ytdl/staging folder).")
-    flagged = [r for r in results if r.verdict in ("truncated", "gap")]
+    flagged = [r for r in results if r.verdict in FLAGGED_VERDICTS]
     flagged.sort(key=lambda r: (-CONFIDENCE_RANK[r.confidence], r.path))
     if flagged:
         lines.append("\nProbably damaged (consider downloading again):")
@@ -971,8 +1087,12 @@ def summary(results: list[Result], skipped_unfinished: list[str], unused_mapping
     if unreadable:
         lines.append("\nUnreadable:")
         lines += [f"  {r.path}: {r.details[0]}" for r in unreadable]
+    doubtful = [r for r in results if r.verdict == "ok" and r.length_doubt]
+    if doubtful:
+        lines.append("\nLength within the tolerance, but off by more than rounding (worth a look):")
+        lines += [f"  {r.path}: {r.details[0]}" for r in doubtful]
     if counts.get("unknown"):
-        lines.append(f"\n{counts['unknown']} file(s) are 'unknown': no expected duration was available, so a "
+        lines.append(f"\n{counts['unknown']} file(s) are 'unknown': no usable expected duration was available, so a "
                      "missing ending could not be checked.\nThese are NOT confirmed fine. Add their expected "
                      "durations with --expected to check them.")
     if fast:
@@ -1083,7 +1203,7 @@ def main(argv: list[str] | None = None) -> int:
     if expected is not None:
         unused = [k for k in expected.entries if k not in expected.used]
     print("\n" + summary(results, skipped_unfinished, unused, args.fast), file=sys.stderr)
-    return 1 if any(r.verdict in ("truncated", "gap") for r in results) else 0
+    return 1 if any(r.verdict in FLAGGED_VERDICTS for r in results) else 0
 
 
 if __name__ == "__main__":

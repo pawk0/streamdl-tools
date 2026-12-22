@@ -1,8 +1,14 @@
 # find_truncated.py
 
-Flags media files that are probably missing HLS/DASH fragments: downloads that StreamDL
-finished before PR #63, while yt-dlp was still skipping segments that failed. It is read-only
-and only ever writes the reports you ask for. Needs Python 3.9+ and ffmpeg/ffprobe; no other
+Flags media files that are probably missing HLS/DASH fragments, or contain some twice. Scan
+downloads that StreamDL finished before:
+
+* pawk0/StreamDL#63, while yt-dlp was still skipping segments that failed;
+* pawk0/StreamDL#102 and pawk0/StreamDL#103: a resumed download could skip several segments in a
+  row, and a crash or failed write could leave a partial segment before the full one, or write a
+  segment twice.
+
+It is read-only and only ever writes the reports you ask for. Needs Python 3.9+ and ffmpeg/ffprobe; no other
 dependencies.
 
 ```bash
@@ -10,7 +16,7 @@ python3 find_truncated.py ~/Downloads/StreamDL --expected durations.csv --csv re
 ```
 
 Without `--csv`/`--json`, the table goes to stdout as CSV. The summary always goes to stderr.
-Exit code: 0 = nothing flagged, 1 = something flagged (`truncated` or `gap`), 2 = usage error.
+Exit code: 0 = nothing flagged, 1 = something flagged (`truncated`, `gap` or `repeated`), 2 = usage error.
 
 ## Verdicts
 
@@ -18,8 +24,9 @@ Exit code: 0 = nothing flagged, 1 = something flagged (`truncated` or `gap`), 2 
 |---|---|
 | `truncated` | shorter than the expected duration (high), or one track much shorter than another (medium) |
 | `gap` | a jump in the timestamps (high when every track shows it), MPEG-TS continuity errors, or missing DASH fragment numbers |
-| `ok` | matches the expected duration **and** no gaps (high); `medium` if the gap check couldn't run (MP3, `--fast`) |
-| `unknown` | no expected duration, so **a missing ending can't be seen**. This does not mean the file is fine |
+| `repeated` | a segment written twice, or partly and then in full; nothing is necessarily missing. High when a raw file holds the same packets twice in a row, low when a file is only longer than expected |
+| `ok` | matches the expected duration **and** no gaps (high); `medium` if the gap check couldn't run (MP3, `--fast`); `low` if the length is within the tolerance but off by more than rounding explains (over 0.5 s too long, or over 10 s too short after a remux): worth a look, and listed in the summary |
+| `unknown` | no usable expected duration, so **a missing ending can't be seen**. This does not mean the file is fine |
 | `unreadable` | ffprobe can't open it |
 
 ## Expected durations (`--expected`)
@@ -45,7 +52,7 @@ Live manifests (no `#EXT-X-ENDLIST`, or `type="dynamic"`) are flagged in `expect
 ## Options worth knowing
 
 * `--fast`: duration check only (no packet scan). About 0.3 s per file instead of about 3.7 s per hour of video.
-* `--tolerance-seconds 2 --tolerance-percent 2`: allowed shortfall is the larger of the two. With
+* `--tolerance-seconds 2 --tolerance-percent 2`: allowed difference is the larger of the two. With
   the default, one dropped 2 s segment in an MP3 (where gaps are otherwise invisible) is *not* caught;
   `--tolerance-seconds 1` catches it.
 * `--gap-min-seconds 1 --gap-factor 10`: a timestamp jump counts as a gap when it is larger than both.
@@ -56,7 +63,7 @@ Live manifests (no `#EXT-X-ENDLIST`, or `type="dynamic"`) are flagged in `expect
 The handoff left these questions open. Answers from fixture tests and from end-to-end runs
 of the real yt-dlp, with StreamDL's pre-#63 options and a local server returning 403 for chosen segments:
 
-* **The timestamp jump survives the remux.** A gap stays a ~2 s jump in the timestamps after yt-dlp's
+* **A timestamp jump of up to ~10 s survives the remux.** (Longer ones: see "Known limits".) A gap stays a ~2 s jump in the timestamps after yt-dlp's
   MPEG-TS→MP4 fixup and after a `-c copy` remux to MKV. The file still reports the full 12 s duration,
   so the duration check alone can't see a gap in the middle.
 * **MP3 hides gaps.** Audio extraction re-encodes with new timestamps (gapped 12 s → 10.06 s, no jump).
@@ -83,8 +90,18 @@ of the real yt-dlp, with StreamDL's pre-#63 options and a local server returning
 
 * HLS discontinuities (inserted ads, stream restarts) can also produce timestamp jumps. Backward jumps
   lower the confidence to medium.
-* Continuity errors without any timestamp jump get `low` confidence: some packagers restart the
-  counters in every segment.
+* **More than ~10 s skipped in one place leaves no jump after a remux from MPEG-TS.** ffmpeg treats a longer
+  jump as a discontinuity (`-dts_delta_threshold`) and closes it up, so the file is just shorter. Only
+  `--expected` shows the loss; without it the file is `unknown`. The raw `.ts` still shows the jump.
+* **Partial or repeated segments leave only extra length after a remux**, so they too need `--expected`.
+  Up to 0.5 s extra counts as rounding. Over the tolerance the file is `repeated` (low), unless the
+  excess is above 60 s or 20% of the expected duration: then the mapping entry is probably for a different file.
+* In raw MPEG-TS, a repeat is recognised by the same packets (timestamps and sizes) coming twice in a
+  row. Inserted ads also jump backward but hold different packets. The same ad played twice back to back
+  with the same timestamps would look like a repeat.
+* Continuity errors without any timestamp jump get `low` confidence when they are frequent (some packagers
+  restart the counters in every segment) or come with a backward jump (inserted ads), and `medium` when there
+  is at most one per 30 s.
 * Files still in segment form get one more check: raw MPEG-TS continuity counters, or the `mfhd`
   sequence numbers of raw fragmented MP4 (DASH that was never merged or remuxed, e.g. from older yt-dlp
   or site extractors). A hole in the numbering is reported even when the timestamps can't show it.
@@ -104,4 +121,5 @@ python3 test_find_truncated.py
 Builds the handoff's fixtures with ffmpeg (complete, missing ending, gap in the middle as
 MP4/MKV/TS, MP3 of the gap; the same for DASH as merged MP4/MKV/WebM, plus raw fragmented MP4 with
 a global `sidx`, with and without `tfdt`, and the MPD as the expected-duration source; merged file with short audio, awkward filenames, an unreadable file,
-`.part`/`.ytdl`/staging leftovers) and checks every verdict. `--keep DIR` keeps the fixtures.
+`.part`/`.ytdl`/staging leftovers; and a 60 s stream with a 12 s skip, partial and repeated segments, an inserted ad
+and restarted continuity counters, as TS/MP4/MKV) and checks every verdict. `--keep DIR` keeps the fixtures.
